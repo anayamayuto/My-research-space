@@ -696,6 +696,11 @@ function setDefaultAIMessage() {
   aiMessageText.textContent = "あなたの学習をサポートします。";
   aiActionsContainer.innerHTML = "";
   state.aiTriggerTracker.currentPattern = null;
+  // After the user acknowledges (button / close), let the AI react again:
+  // clear the message cooldown and the forecast / break cooldowns so the next
+  // detection can fire a fresh message instead of staying silent.
+  state.aiTriggerTracker.lastMessageTime = 0;
+  if (typeof drowsy !== 'undefined') { drowsy._lastForecastWarn = 0; drowsy._lastBreak = 0; }
 }
 
 function showAIMessage(pattern, text, actions = []) {
@@ -791,10 +796,12 @@ function checkAITriggers() {
   }
 
   // Prediction runs whenever tracking is on (so the monitor always moves).
-  // INTERVENTIONS (pause / rewind suggestions) only fire while the video
-  // is actually playing.
-  const videoActive = state.videoLoaded && !mainVideo.paused;
-  if (!videoActive) {
+  // INTERVENTIONS fire while tracking is on. With a lecture video loaded they
+  // only fire while it is playing (don't nag on a paused video); with NO video
+  // loaded (tracking-only / demo mode) they fire on tracking alone.
+  const interventionsActive = state.webcamRunning &&
+    (!state.videoLoaded || !mainVideo.paused);
+  if (!interventionsActive) {
     tracker.confusionStart = null;
     tracker.distractionStart = null;
     tracker.badPostureStart = null;
@@ -813,9 +820,10 @@ function applyTriggerLogic(classId, now, tracker) {
       if (!tracker.confusionStart) tracker.confusionStart = now;
       else if (now - tracker.confusionStart > 3000) {
         flashStateBar(1);
-        showAIMessage('A', "少し難しいですか？もう一度見直すのもおすすめです。", [
-          { label: "⏪ 10秒戻る", onClick: () => { mainVideo.currentTime = Math.max(0, mainVideo.currentTime - 10); setDefaultAIMessage(); tracker.confusionStart = null; } }
-        ]);
+        const confActs = state.videoLoaded
+          ? [{ label: "⏪ 10秒戻る", onClick: () => { mainVideo.currentTime = Math.max(0, mainVideo.currentTime - 10); setDefaultAIMessage(); tracker.confusionStart = null; } }]
+          : [{ label: "✅ 了解", onClick: () => { setDefaultAIMessage(); tracker.confusionStart = null; } }];
+        showAIMessage('A', "少し難しいですか？もう一度見直すのもおすすめです。", confActs);
         tracker.confusionStart = null;
       }
     } else {
@@ -826,9 +834,9 @@ function applyTriggerLogic(classId, now, tracker) {
       if (!tracker.distractionStart) tracker.distractionStart = now;
       else if (now - tracker.distractionStart > 5000) {
         flashStateBar(2);
-        mainVideo.pause();
+        if (state.videoLoaded) mainVideo.pause();
         showAIMessage('B', "少し疲れが見えますね。リフレッシュしましょう！", [
-          { label: "✅ 了解", onClick: () => { setDefaultAIMessage(); tracker.distractionStart = null; mainVideo.play(); } }
+          { label: "✅ 了解", onClick: () => { setDefaultAIMessage(); tracker.distractionStart = null; if (state.videoLoaded) mainVideo.play(); } }
         ]);
         tracker.distractionStart = null;
       }
@@ -1054,6 +1062,11 @@ const DROWSY = {
   SMOOTH_N: 15,            // average predictions over ~30s
   SCORE_THRESHOLD: 0.6,    // smoothed drowsiness score that triggers a break
   BREAK_COOLDOWN: 120000,  // min 2 min between break suggestions
+  // --- Forecast (short-horizon prediction of the drowsiness trend) ---
+  FORECAST_HISTORY_MS: 90000,  // look at the last 90s of scores to fit a trend
+  FORECAST_HORIZON_S: 45,      // project the score this many seconds ahead
+  FORECAST_RISE_EPS: 0.0008,   // slope (per sec) above this = "rising" (~+3.6%/min)
+  FORECAST_COOLDOWN: 90000,    // min gap between early "予兆" warnings
   FEATURE_NAMES: [
     "perclos", "blinkRate", "meanBlinkDur", "longBlinks", "yawns",
     "nods", "pitchStd", "pitchDrift", "postureStd", "elapsedMin",
@@ -1076,6 +1089,9 @@ const drowsy = {
   rowsSent: 0,
   model: null, scaler: null,
   predSmoothed: null, // {probs:[3], score}
+  _scoreHist: [],     // recent {t, v} drowsiness scores, for trend fitting
+  forecast: null,     // {cur, slope, projected, etaSec, rising}
+  _lastForecastWarn: 0,
   _predHist: [],
   trackStart: null,
   _lastFeat: 0, _lastRow: 0, _lastPred: 0, _lastBreak: 0, _lastReminder: 0,
@@ -1098,6 +1114,7 @@ function resetDrowsyTracking() {
   drowsy.baselineEye = null; drowsy._baselineBuf = [];
   drowsy._inBlink = false; drowsy._inYawn = false;
   drowsy.features = null; drowsy._predHist = []; drowsy.predSmoothed = null;
+  drowsy._scoreHist = []; drowsy.forecast = null; drowsy._lastForecastWarn = 0;
   drowsy.trackStart = Date.now();
 }
 
@@ -1179,6 +1196,7 @@ function drowsySample(now) {
     computeDrowsyFeatures(now);
     maybeSendDrowsyRow(now);
     maybePredictDrowsy(now);
+    updateDrowsyForecast(now);
   }
 }
 
@@ -1269,16 +1287,102 @@ function maybePredictDrowsy(now) {
   drowsy.predSmoothed = { probs: avg, score };
 
   // Break suggestion: sustained drowsiness while the video is playing
-  const videoActive = state.videoLoaded && !mainVideo.paused;
-  if (videoActive && n >= DROWSY.SMOOTH_N && score > DROWSY.SCORE_THRESHOLD &&
+  const active = state.webcamRunning && (!state.videoLoaded || !mainVideo.paused);
+  if (active && n >= DROWSY.SMOOTH_N && score > DROWSY.SCORE_THRESHOLD &&
       now - drowsy._lastBreak > DROWSY.BREAK_COOLDOWN) {
     drowsy._lastBreak = now;
     if (vizEls) flashEl(vizEls.drowsyArea);
-    mainVideo.pause();
-    showAIMessage('E', '眠気のサインが続いています。動画を止めました。少し休憩しませんか?', [
-      { label: '☕ 休憩する', onClick: () => { setDefaultAIMessage(); } },
-      { label: '▶ 続ける', onClick: () => { setDefaultAIMessage(); mainVideo.play(); } },
-    ]);
+    const hasVideo = state.videoLoaded && mainVideo && !mainVideo.paused;
+    if (hasVideo) mainVideo.pause();
+    showAIMessage('E',
+      hasVideo
+        ? '眠気のサインが続いています。動画を止めました。少し休憩しませんか?'
+        : '眠気のサインが続いています。少し休憩しませんか?',
+      hasVideo
+        ? [{ label: '☕ 休憩する', onClick: () => { setDefaultAIMessage(); } },
+           { label: '▶ 続ける', onClick: () => { setDefaultAIMessage(); mainVideo.play(); } }]
+        : [{ label: '☕ 了解', onClick: () => { setDefaultAIMessage(); } }]);
+  }
+}
+
+// ==================================================================
+// ========== Drowsiness forecast (short-horizon prediction) ========
+// ==================================================================
+// Turns the "current state" judgement into a small look-ahead: a model-free
+// drowsiness index built from the window features, a linear trend over the
+// last ~90s, and a projection ~45s into the future. When the projection is
+// about to cross the break threshold we nudge the learner *before* it happens
+// (non-blocking) — the "点"→"線" step. Works even with no trained model.
+
+/** Model-free drowsiness index in [0,1] from the 10 window features. */
+function heuristicDrowsyScore(f) {
+  if (!f) return 0;
+  const perclos = f[0], meanBlinkDur = f[2], longBlinks = f[3],
+        yawns = f[4], nods = f[5], pitchDrift = f[7];
+  let s = 0;
+  s += Math.min(perclos * 2.5, 1) * 0.38;              // eyes closed share
+  s += Math.min(longBlinks / 4, 1) * 0.20;             // long blinks
+  s += Math.min(yawns / 2, 1) * 0.15;                  // yawns
+  s += Math.min(nods / 2, 1) * 0.15;                   // head nods
+  s += Math.min(Math.max(pitchDrift / 15, 0), 1) * 0.07; // head drifting down
+  s += Math.min(Math.max((meanBlinkDur - 0.2) / 0.3, 0), 1) * 0.05; // slower blinks
+  return Math.min(Math.max(s, 0), 1);
+}
+
+/** Least-squares slope (per second) of the recent score history. */
+function _scoreSlopePerSec(hist) {
+  if (hist.length < 5) return 0;
+  const t0 = hist[0].t;
+  let sx = 0, sy = 0, sxx = 0, sxy = 0;
+  const n = hist.length;
+  for (const p of hist) {
+    const x = (p.t - t0) / 1000;
+    sx += x; sy += p.v; sxx += x * x; sxy += x * p.v;
+  }
+  const denom = n * sxx - sx * sx;
+  return Math.abs(denom) > 1e-9 ? (n * sxy - sx * sy) / denom : 0;
+}
+
+function updateDrowsyForecast(now) {
+  if (!drowsy.features) return;
+
+  // Prefer the trained model's score when available, else the heuristic.
+  const cur = (drowsy.model && drowsy.predSmoothed)
+    ? drowsy.predSmoothed.score
+    : heuristicDrowsyScore(drowsy.features);
+
+  drowsy._scoreHist.push({ t: now, v: cur });
+  const cutoff = now - DROWSY.FORECAST_HISTORY_MS;
+  while (drowsy._scoreHist.length && drowsy._scoreHist[0].t < cutoff) drowsy._scoreHist.shift();
+
+  const slope = _scoreSlopePerSec(drowsy._scoreHist); // per second
+  const horizon = DROWSY.FORECAST_HORIZON_S;
+  const projected = Math.min(Math.max(cur + slope * horizon, 0), 1);
+  const thr = DROWSY.SCORE_THRESHOLD;
+
+  let etaSec = Infinity;
+  if (slope > 1e-5 && cur < thr) etaSec = (thr - cur) / slope;
+
+  const rising = slope > DROWSY.FORECAST_RISE_EPS;
+  drowsy.forecast = { cur, slope, projected, etaSec, rising };
+
+  // Early, non-blocking "予兆" nudge: fire before the hard break triggers.
+  // Works in tracking-only mode too (no lecture video needed).
+  const active = state.webcamRunning && (!state.videoLoaded || !mainVideo.paused);
+  const redZone = projected > 0.6;                         // forecast gauge turns red
+  const willSoonCross = rising && cur < thr && projected >= thr &&
+                        etaSec > 0 && etaSec <= horizon;    // predicted to cross soon
+  if (active && (redZone || willSoonCross) &&
+      now - drowsy._lastForecastWarn > DROWSY.FORECAST_COOLDOWN) {
+    drowsy._lastForecastWarn = now;
+    if (vizEls && vizEls.fcArea) flashEl(vizEls.fcArea);
+    // Red zone = urgent "you're about to fall asleep" (warning style 'E').
+    // Otherwise a gentle early heads-up (neutral style 'F').
+    const msg = redZone
+      ? '⚠️ そろそろ寝てしまいそうです！一度休憩しましょう。'
+      : `このままだと約${Math.round(etaSec)}秒後に眠くなりそうです。早めに休憩しませんか?`;
+    showAIMessage(redZone ? 'E' : 'F', msg,
+      [{ label: '✅ 了解', onClick: () => { setDefaultAIMessage(); } }]);
   }
 }
 
@@ -1426,6 +1530,15 @@ function initVizPanel() {
       <div id="vizStateBars"></div>
     </div>
 
+    <div class="viz-divider"></div>
+
+    <div class="viz-section" id="vizFcArea">
+      <div class="viz-label"><span>🔮 眠気の先読み (予測)</span><span class="viz-stat" id="vizFcEta"></span></div>
+      <div class="viz-drowsy-score"><span id="vizFcScore">--</span><span style="font-size:12px;color:#94a3b8"> /100 <span id="vizFcLabel"></span></span></div>
+      <div class="viz-gauge"><div id="vizFcBar"></div></div>
+      <div class="viz-muted" style="margin-top:4px">現在 <span id="vizFcCur">--</span> → 45秒後 <span id="vizFcProj">--</span> <span id="vizFcTrend">→ 安定</span></div>
+    </div>
+
     <div id="vizDrowsyBlock">
       <div class="viz-section">
         <div class="viz-label"><span>😴 眠気モデル</span></div>
@@ -1503,6 +1616,9 @@ function initVizPanel() {
     drowsyScore: q('vizDrowsyScore'), drowsyLabel: q('vizDrowsyLabel'),
     drowsyBar: q('vizDrowsyBar'),
     drowsyP0: q('vizDrowsyP0'), drowsyP1: q('vizDrowsyP1'), drowsyP2: q('vizDrowsyP2'),
+    fcArea: q('vizFcArea'), fcEta: q('vizFcEta'), fcScore: q('vizFcScore'),
+    fcLabel: q('vizFcLabel'), fcBar: q('vizFcBar'),
+    fcCur: q('vizFcCur'), fcProj: q('vizFcProj'), fcTrend: q('vizFcTrend'),
     rowCount: q('vizRowCount'),
   };
 }
@@ -1593,7 +1709,7 @@ function drawSparkline(canvas, points, opts = {}) {
 // kept compositor-cheap: two small canvas strokes + transform-only bar
 // updates. Text/DOM classes update on a 250ms slow path — numbers don't
 // need 60fps, but motion does.
-const vizDisp = { probs: [0, 0, 0, 0, 0], perclos: 0, drowsyScore: 0 };
+const vizDisp = { probs: [0, 0, 0, 0, 0], perclos: 0, drowsyScore: 0, fcScore: 0 };
 let _lastSlowUpdate = 0;
 const _lerp = (cur, target) => cur + (target - cur) * 0.18;
 
@@ -1631,6 +1747,10 @@ function vizFrame() {
   if (drowsy.model && drowsy.predSmoothed) {
     vizDisp.drowsyScore = _lerp(vizDisp.drowsyScore, Math.min(1, drowsy.predSmoothed.score));
     vizEls.drowsyBar.style.transform = `scaleX(${vizDisp.drowsyScore.toFixed(4)})`;
+  }
+  if (drowsy.forecast && vizEls.fcBar) {
+    vizDisp.fcScore = _lerp(vizDisp.fcScore, Math.min(1, drowsy.forecast.projected));
+    vizEls.fcBar.style.transform = `scaleX(${vizDisp.fcScore.toFixed(4)})`;
   }
 
   // Slow path: text and class changes, 4x/sec
@@ -1695,6 +1815,26 @@ function renderVizSlow(probs) {
     setText(vizEls.drowsyP0, (dp[0] * 100).toFixed(0));
     setText(vizEls.drowsyP1, (dp[1] * 100).toFixed(0));
     setText(vizEls.drowsyP2, ((dp[2] || 0) * 100).toFixed(0));
+  }
+
+  // Forecast panel (works with or without a trained drowsy model)
+  if (drowsy.forecast) {
+    const fc = drowsy.forecast;
+    const col = fc.projected > 0.6 ? '#f87171' : fc.projected > 0.35 ? '#fbbf24' : '#34d399';
+    setText(vizEls.fcScore, (fc.projected * 100).toFixed(0));
+    if (vizEls._lastFcCol !== col) {
+      vizEls._lastFcCol = col;
+      vizEls.fcScore.parentElement.style.color = col;
+      vizEls.fcBar.style.background = col;
+    }
+    setText(vizEls.fcLabel, fc.projected > 0.6 ? '要注意' : fc.projected > 0.35 ? 'やや眠そう' : '安定');
+    setText(vizEls.fcCur, (fc.cur * 100).toFixed(0));
+    setText(vizEls.fcProj, (fc.projected * 100).toFixed(0));
+    const trend = fc.slope > DROWSY.FORECAST_RISE_EPS ? '▲ 上昇中'
+      : fc.slope < -DROWSY.FORECAST_RISE_EPS ? '▼ 低下中' : '→ 安定';
+    setText(vizEls.fcTrend, trend);
+    setText(vizEls.fcEta,
+      (fc.rising && isFinite(fc.etaSec) && fc.etaSec <= 120) ? `約${Math.round(fc.etaSec)}秒後に注意` : '');
   }
 
   setText(vizEls.rowCount, drowsy.recording
